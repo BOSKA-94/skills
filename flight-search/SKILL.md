@@ -51,15 +51,37 @@ for f in ryanair_fares("KRK", "2026-06-25", "2026-06-25"):
     ob = f["outbound"]
     print(ob["arrivalAirport"]["iataCode"],
           ob["departureDate"][11:16], "->", ob["arrivalDate"][11:16],
-          "PLN", ob["price"]["value"],
+          ob["price"]["value"], ob["price"]["currencyCode"],
           ob["flightNumber"])
 ```
 
 Response fields per fare:
 - `outbound.departureDate` / `arrivalDate` — ISO datetime string
-- `outbound.price.value` — price in local currency (PLN for Polish airports)
+- `outbound.price.value` — price in the **departure airport's local currency**
+- `outbound.price.currencyCode` — always read this; do **not** assume PLN. Polish airports return PLN, Italian airports return EUR, Greek airports return EUR, Croatian airports return EUR, etc.
 - `outbound.flightNumber` — e.g. `FR7040`
 - `outbound.arrivalAirport.iataCode` — destination IATA
+
+### Round-trip return leg
+
+The farfnd API is departure-only — it cannot search *to* a specific airport. To price the return leg (e.g., Zadar → Krakow), call farfnd **from the destination** and filter by the origin IATA code:
+
+```python
+def ryanair_return_fares(destination_iata, origin_iata, date_from, date_to):
+    """Return flights from a coastal destination back to the origin airport."""
+    all_fares = ryanair_fares(destination_iata, date_from, date_to)
+    return [
+        f for f in all_fares
+        if f["outbound"]["arrivalAirport"]["iataCode"] == origin_iata
+    ]
+
+# Example: ZAD → KRK on Jul 26
+returns = ryanair_return_fares("ZAD", "KRK", "2026-07-26", "2026-07-26")
+```
+
+For a round-trip total: sum the outbound price (KRK → ZAD) and the return price (ZAD → KRK). Do **not** re-query KRK for the return date — that gives a second outbound, not a return price.
+
+**Mixed-currency round trips:** the outbound (from a Polish airport) will be in PLN; the return (from a foreign airport) will be in that country's currency (EUR for Italy, Greece, Croatia, Spain, etc.). Always read `price.currencyCode` on each leg and display both currencies separately, or convert to a common currency before summing. Never add PLN and EUR values as if they were the same unit.
 
 ---
 
@@ -67,45 +89,79 @@ Response fields per fare:
 
 Requires discovering the current version number first — it changes with releases.
 
-### Step 1: Discover the current API version
+### Step 1: Discover the current API version and initialize a session
+
+The frontend bundle is served from `www.wizzair.com`. The API version is embedded in it.
+
+**Important:** A real server-issued `RequestVerificationToken` cookie is required. A fake/dummy value causes bot protection to intermittently block requests with an empty response body. You must first hit any `be.wizzair.com` endpoint to receive the cookie.
 
 ```bash
-curl -s "https://wizzair.com/" \
+# Get version from the frontend
+VERSION=$(curl -sL "https://www.wizzair.com/" \
   -H "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" \
-  -L | grep -oE '"apiUrl":"https://be\.wizzair\.com/[0-9]+\.[0-9]+\.[0-9]+'
-```
+  | grep -oE 'be\.wizzair\.com/[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d/ -f2)
 
-This returns something like `"apiUrl":"https://be.wizzair.com/28.10.1`. Extract `28.10.1` as the version.
+# Initialize session — gets RequestVerificationToken + ASP.NET_SessionId cookies
+curl -s "https://be.wizzair.com/${VERSION}/Api/asset/MapData?languageCode=en-gb" \
+  -c /tmp/wizz_session.txt \
+  -H "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 KHTML, like Gecko Chrome/124.0.0.0 Safari/537.36" \
+  -H "Origin: https://www.wizzair.com" \
+  -H "Referer: https://www.wizzair.com/" \
+  -o /dev/null
+
+TOKEN=$(grep RequestVerificationToken /tmp/wizz_session.txt | awk '{print $NF}')
+```
 
 In Python:
 ```python
 import subprocess, re
 
-def get_wizz_version():
+WIZZ_COOKIE_FILE = "/tmp/wizz_session.txt"
+
+def get_wizz_version_and_session():
     r = subprocess.run(
-        ["curl", "-s", "https://wizzair.com/",
+        ["curl", "-s", "https://www.wizzair.com/",
          "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
          "-L"],
         capture_output=True, text=True
     )
     m = re.search(r'be\.wizzair\.com/(\d+\.\d+\.\d+)', r.stdout)
-    return m.group(1) if m else None
+    version = m.group(1) if m else None
+    if not version:
+        return None, None
+    # Initialize session to get real CSRF token
+    subprocess.run([
+        "curl", "-s",
+        f"https://be.wizzair.com/{version}/Api/asset/MapData?languageCode=en-gb",
+        "-c", WIZZ_COOKIE_FILE,
+        "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 KHTML, like Gecko Chrome/124.0.0.0 Safari/537.36",
+        "-H", "Origin: https://www.wizzair.com",
+        "-H", "Referer: https://www.wizzair.com/",
+        "-o", "/dev/null",
+    ], capture_output=True, text=True)
+    token = None
+    with open(WIZZ_COOKIE_FILE) as f:
+        for line in f:
+            if "RequestVerificationToken" in line:
+                token = line.strip().split()[-1]
+                break
+    return version, token
 ```
 
 ### Step 2: Query the timetable endpoint
 
 `POST https://be.wizzair.com/{VERSION}/Api/search/timetable`
 
-The CSRF token header is required but any non-empty string works — the validation is loose.
+Pass the cookie file AND the real token as the `x-requestverificationtoken` header.
 
 ```bash
-VERSION="28.10.1"  # from Step 1
-
 curl -s -X POST "https://be.wizzair.com/${VERSION}/Api/search/timetable" \
   -H "Content-Type: application/json;charset=UTF-8" \
-  -H "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" \
-  -H "Origin: https://wizzair.com" \
-  -H "x-requestverificationtoken: dummy" \
+  -H "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 KHTML, like Gecko Chrome/124.0.0.0 Safari/537.36" \
+  -H "Origin: https://www.wizzair.com" \
+  -H "Referer: https://www.wizzair.com/en-gb/flights/search" \
+  -H "x-requestverificationtoken: ${TOKEN}" \
+  -b /tmp/wizz_session.txt \
   -d '{
     "flightList": [
       {"departureStation": "KRK", "arrivalStation": "RHO",
@@ -118,11 +174,15 @@ curl -s -X POST "https://be.wizzair.com/${VERSION}/Api/search/timetable" \
   }'
 ```
 
+**Error handling:**
+- `{"validationCodes":["InvalidMarket"]}` with HTTP 400 — Wizz Air doesn't operate this route. Not a session or auth problem; just skip it.
+- Empty response body — rate-limited or bot-blocked. Reduce request frequency or refresh the session.
+
 In Python:
 ```python
 import json, subprocess
 
-def wizz_timetable(version, dep, arr, date_from, date_to, adults=1):
+def wizz_timetable(version, token, dep, arr, date_from, date_to, adults=1):
     payload = json.dumps({
         "flightList": [{"departureStation": dep, "arrivalStation": arr,
                         "from": date_from, "to": date_to}],
@@ -135,12 +195,20 @@ def wizz_timetable(version, dep, arr, date_from, date_to, adults=1):
         "curl", "-s", "-X", "POST",
         f"https://be.wizzair.com/{version}/Api/search/timetable",
         "-H", "Content-Type: application/json;charset=UTF-8",
-        "-H", "User-Agent: Mozilla/5.0",
-        "-H", "Origin: https://wizzair.com",
-        "-H", "x-requestverificationtoken: dummy",
+        "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 KHTML, like Gecko Chrome/124.0.0.0 Safari/537.36",
+        "-H", "Origin: https://www.wizzair.com",
+        "-H", "Referer: https://www.wizzair.com/en-gb/flights/search",
+        "-H", f"x-requestverificationtoken: {token}",
+        "-b", WIZZ_COOKIE_FILE,
         "-d", payload,
     ], capture_output=True, text=True)
-    return json.loads(r.stdout).get("outboundFlights", [])
+    try:
+        data = json.loads(r.stdout)
+        if "validationCodes" in data:  # route doesn't exist — not an error
+            return []
+        return data.get("outboundFlights", [])
+    except Exception:
+        return []  # empty body = rate limited, silently skip
 ```
 
 Response fields per flight:
@@ -153,12 +221,92 @@ Note: this endpoint returns one result per day, not per individual flight. Use `
 
 ---
 
+## Ryanair schedules API
+
+The `farfnd` API returns **only the cheapest flight per route per day** — it silently skips other flights on the same route if they cost more. To discover all flights on a specific route, use the schedules API first (no prices), then cross-reference with `farfnd` for the price.
+
+```bash
+# All flights on a route for a given month (times in local timezone, no prices)
+curl -s "https://services-api.ryanair.com/timtbl/3/schedules/KRK/BRI/years/2026/months/7"
+```
+
+In Python:
+```python
+import subprocess, json
+
+def ryanair_schedules(orig, dest, year, month):
+    url = f"https://services-api.ryanair.com/timtbl/3/schedules/{orig}/{dest}/years/{year}/months/{month}"
+    r = subprocess.run(["curl", "-s", url, "-H", "Accept: application/json"],
+                       capture_output=True, text=True)
+    try:
+        data = json.loads(r.stdout)
+        result = {}
+        for day_entry in data.get("days", []):
+            day = day_entry["day"]
+            result[day] = [
+                (f["departureTime"], f["arrivalTime"], f.get("flightNumber", "?"))
+                for f in day_entry.get("flights", [])
+            ]
+        return result
+    except: return {}
+```
+
+**Important note on times:** the schedules API returns **local times**; the `farfnd` API returns **UTC**. For Polish airports in summer (UTC+2), subtract 2 hours to compare: schedules 08:00 local = farfnd ~06:00.
+
+The `farfnd` price applies to whichever schedule flight it matches. Prices for other flights on the same day are not accessible via API without a browser session — direct the user to the Ryanair website for those.
+
+---
+
+## Presenting results
+
+Always show **all available flights**, not just the cheapest one per airport. Use the schedules API to find which flights exist, `farfnd` for prices, and note when a flight's price requires website verification.
+
+Highlight the best option clearly (e.g. ⭐ or **bold**), but keep all options visible so the user can make an informed choice based on timing preferences, not just price.
+
+---
+
 ## Typical workflow
 
-1. Query **outbound** flights (all destinations or a specific route) for your departure date
-2. Filter results to coastal/relevant destinations using a set of IATA codes
-3. Query **return** flights from those destinations back to your home airports
-4. Combine into round-trip totals and sort by price
+1. Use **schedules API** to get all flight times on the target route and date
+2. Use **farfnd API** to get the cheapest fare (matches the cheapest flight in the schedule)
+3. For other flights in the schedule, note they exist but prices need website verification
+4. For Wizz Air, query the timetable endpoint directly per route
+5. Present all flights grouped by departure airport, highlight best value
+6. For round trips: query the return leg FROM the destination (see "Round-trip return leg" above), combine with outbound, and show pairings sorted by total
+
+---
+
+## Multi-origin shared destination workflow
+
+When travellers depart from **different cities** (e.g., one from Warsaw, friends from Krakow) and want to meet at the same coastal destination:
+
+1. **Query each origin separately** using farfnd for the outbound date(s).
+2. **Intersect the destination sets** — only keep destinations that have a flight from *every* origin.
+3. **Query return legs FROM each shared destination** back to each origin (using `ryanair_return_fares` above). A destination is only usable if returns exist for *all* origins.
+4. **Compute combined cost** per destination: sum all per-person round-trip prices (outbound + return for each traveller).
+5. **Sort by combined total** and present one row per destination.
+
+```python
+krk_out = outbound_by_dest("KRK", out_start, out_end)   # {dest: {date: fare}}
+wmi_out = outbound_by_dest("WMI", out_start, out_end)
+shared  = set(krk_out) & set(wmi_out)
+
+krk_ret = returns_from_dests(shared, "KRK", ret_start, ret_end)  # query from each dest→KRK
+wmi_ret = returns_from_dests(shared, "WMI", ret_start, ret_end)
+valid   = shared & set(krk_ret) & set(wmi_ret)
+
+for dest in sorted(valid):
+    combined = best_out(krk_out, dest) + best_out(wmi_out, dest) \
+             + best_ret(krk_ret, dest) + best_ret(wmi_ret, dest)
+    print(dest, combined)
+```
+
+### Flexible mode: avoid combination explosion
+
+With ±1 day and two origins you get up to 3 × 3 × 3 × 3 = 81 date combinations per destination, producing hundreds of rows. Reduce before presenting:
+- **Group by destination** and keep only the single cheapest date combination.
+- Apply time-of-day preferences (evening/morning) as a tiebreaker, not a filter.
+- Present one row per destination in the final table.
 
 ---
 
@@ -237,60 +385,25 @@ Critical: **never query Wizz Air with WMI** — the API does not recognise that 
 
 Use this set to filter Ryanair results:
 ```python
-COASTAL = {
+# Airports directly on the coast or on a sea island — genuine beach destinations
+COASTAL_DIRECT = {
     'ZAD','SPU','DBV','BRI','RMI','NAP','RHO','HER','CHQ','ATH',
     'JMK','SMI','MLA','PMI','IBZ','AGP','ALC','VLC','BCN','NCE',
     'VAR','LCA','FAO','OLB','AHO','CTA','PMO','CAG','SUF','REG',
-    'PSA','GRO','CIA','BGY','VCE','TPS','LMP',
+    'TPS','LMP',
 }
+
+# Gateway hubs near the coast — NOT beach destinations themselves
+# BGY = Milan Bergamo (inland), CIA = Rome Ciampino (30 km from sea),
+# PSA = Pisa, GRO = Girona, VCE = Venice (mainland terminal)
+COASTAL_GATEWAY = {'PSA', 'GRO', 'CIA', 'BGY', 'VCE'}
+
+# Combined — use for broad filtering, but flag GATEWAY airports in output
+COASTAL = COASTAL_DIRECT | COASTAL_GATEWAY
 ```
 
 ---
 
-## Skill location and tool compatibility
+## Skill usage and tool compatibility
 
-The SKILL.md format is recognised by multiple AI coding tools. Where you store the file determines whether it is discovered automatically or must be referenced manually.
-
-### Auto-discovery (recommended)
-
-Move the skill to one of the standard global directories and every supported tool will find it without any extra flags:
-
-```bash
-mkdir -p ~/.agents/skills/flight-search
-mv ~/skills/flight-search/SKILL.md ~/.agents/skills/flight-search/SKILL.md
-```
-
-`~/.agents/skills/` is the cross-tool standard and works everywhere. Alternatively use a tool-specific directory:
-
-| Tool | Global auto-discovery path |
-|---|---|
-| Warp / Oz | `~/.warp/skills/flight-search/SKILL.md` |
-| Claude Code | `~/.claude/skills/flight-search/SKILL.md` |
-| Cursor | `~/.cursor/skills/flight-search/SKILL.md` |
-| GitHub Copilot | `~/.copilot/skills/flight-search/SKILL.md` |
-| OpenAI Codex | `~/.codex/skills/flight-search/SKILL.md` |
-| Gemini | `~/.gemini/skills/flight-search/SKILL.md` |
-| Any of the above | `~/.agents/skills/flight-search/SKILL.md` |
-
-For project-scoped skills (only available inside a specific repo), use the same directory names without `~/`, e.g. `.agents/skills/flight-search/SKILL.md` at the repo root.
-
-### Manual invocation (custom path)
-
-If the skill stays at a custom path (e.g. `~/skills/flight-search/SKILL.md`), reference it explicitly:
-
-**Warp — natural language:**
-> "find flights from Warsaw to Bari, use my flight-search skill at `~/skills/flight-search/SKILL.md`"
-
-**Warp — slash command** (only works after auto-discovery; not available for custom paths).
-
-**Oz CLI:**
-```bash
-oz agent run --skill ~/skills/flight-search/SKILL.md --prompt "find flights from Warsaw to Bari July 23-26"
-```
-
-**Claude Code:**
-```bash
-claude --skill ~/skills/flight-search/SKILL.md "find flights from Warsaw to Bari July 23-26"
-```
-
-**Cursor / Copilot / others:** attach or reference the file in the chat context manually — exact method depends on the tool's UI.
+See the [repository README](../README.md) for setup instructions, auto-discovery paths, invocation examples, and how to use skills directly from GitHub.
