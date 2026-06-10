@@ -247,50 +247,6 @@ COASTAL = {
 
 ---
 
-## Skill location and tool compatibility
+## Skill usage and tool compatibility
 
-The SKILL.md format is recognised by multiple AI coding tools. Where you store the file determines whether it is discovered automatically or must be referenced manually.
-
-### Auto-discovery (recommended)
-
-Move the skill to one of the standard global directories and every supported tool will find it without any extra flags:
-
-```bash
-mkdir -p ~/.agents/skills/flight-search
-mv ~/skills/flight-search/SKILL.md ~/.agents/skills/flight-search/SKILL.md
-```
-
-`~/.agents/skills/` is the cross-tool standard and works everywhere. Alternatively use a tool-specific directory:
-
-| Tool | Global auto-discovery path |
-|---|---|
-| Warp / Oz | `~/.warp/skills/flight-search/SKILL.md` |
-| Claude Code | `~/.claude/skills/flight-search/SKILL.md` |
-| Cursor | `~/.cursor/skills/flight-search/SKILL.md` |
-| GitHub Copilot | `~/.copilot/skills/flight-search/SKILL.md` |
-| OpenAI Codex | `~/.codex/skills/flight-search/SKILL.md` |
-| Gemini | `~/.gemini/skills/flight-search/SKILL.md` |
-| Any of the above | `~/.agents/skills/flight-search/SKILL.md` |
-
-For project-scoped skills (only available inside a specific repo), use the same directory names without `~/`, e.g. `.agents/skills/flight-search/SKILL.md` at the repo root.
-
-### Manual invocation (custom path)
-
-If the skill stays at a custom path (e.g. `~/skills/flight-search/SKILL.md`), reference it explicitly:
-
-**Warp — natural language:**
-> "find flights from Warsaw to Bari, use my flight-search skill at `~/skills/flight-search/SKILL.md`"
-
-**Warp — slash command** (only works after auto-discovery; not available for custom paths).
-
-**Oz CLI:**
-```bash
-oz agent run --skill ~/skills/flight-search/SKILL.md --prompt "find flights from Warsaw to Bari July 23-26"
-```
-
-**Claude Code:**
-```bash
-claude --skill ~/skills/flight-search/SKILL.md "find flights from Warsaw to Bari July 23-26"
-```
-
-**Cursor / Copilot / others:** attach or reference the file in the chat context manually — exact method depends on the tool's UI.
+See the [repository README](../README.md) for setup instructions, auto-discovery paths, invocation examples, and how to use skills directly from GitHub.
