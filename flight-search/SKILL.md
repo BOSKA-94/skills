@@ -67,45 +67,79 @@ Response fields per fare:
 
 Requires discovering the current version number first — it changes with releases.
 
-### Step 1: Discover the current API version
+### Step 1: Discover the current API version and initialize a session
+
+The frontend bundle is served from `www.wizzair.com`. The API version is embedded in it.
+
+**Important:** A real server-issued `RequestVerificationToken` cookie is required. A fake/dummy value causes bot protection to intermittently block requests with an empty response body. You must first hit any `be.wizzair.com` endpoint to receive the cookie.
 
 ```bash
-curl -s "https://wizzair.com/" \
+# Get version from the frontend
+VERSION=$(curl -sL "https://www.wizzair.com/" \
   -H "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" \
-  -L | grep -oE '"apiUrl":"https://be\.wizzair\.com/[0-9]+\.[0-9]+\.[0-9]+'
-```
+  | grep -oE 'be\.wizzair\.com/[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d/ -f2)
 
-This returns something like `"apiUrl":"https://be.wizzair.com/28.10.1`. Extract `28.10.1` as the version.
+# Initialize session — gets RequestVerificationToken + ASP.NET_SessionId cookies
+curl -s "https://be.wizzair.com/${VERSION}/Api/asset/MapData?languageCode=en-gb" \
+  -c /tmp/wizz_session.txt \
+  -H "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 KHTML, like Gecko Chrome/124.0.0.0 Safari/537.36" \
+  -H "Origin: https://www.wizzair.com" \
+  -H "Referer: https://www.wizzair.com/" \
+  -o /dev/null
+
+TOKEN=$(grep RequestVerificationToken /tmp/wizz_session.txt | awk '{print $NF}')
+```
 
 In Python:
 ```python
 import subprocess, re
 
-def get_wizz_version():
+WIZZ_COOKIE_FILE = "/tmp/wizz_session.txt"
+
+def get_wizz_version_and_session():
     r = subprocess.run(
-        ["curl", "-s", "https://wizzair.com/",
+        ["curl", "-s", "https://www.wizzair.com/",
          "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
          "-L"],
         capture_output=True, text=True
     )
     m = re.search(r'be\.wizzair\.com/(\d+\.\d+\.\d+)', r.stdout)
-    return m.group(1) if m else None
+    version = m.group(1) if m else None
+    if not version:
+        return None, None
+    # Initialize session to get real CSRF token
+    subprocess.run([
+        "curl", "-s",
+        f"https://be.wizzair.com/{version}/Api/asset/MapData?languageCode=en-gb",
+        "-c", WIZZ_COOKIE_FILE,
+        "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 KHTML, like Gecko Chrome/124.0.0.0 Safari/537.36",
+        "-H", "Origin: https://www.wizzair.com",
+        "-H", "Referer: https://www.wizzair.com/",
+        "-o", "/dev/null",
+    ], capture_output=True, text=True)
+    token = None
+    with open(WIZZ_COOKIE_FILE) as f:
+        for line in f:
+            if "RequestVerificationToken" in line:
+                token = line.strip().split()[-1]
+                break
+    return version, token
 ```
 
 ### Step 2: Query the timetable endpoint
 
 `POST https://be.wizzair.com/{VERSION}/Api/search/timetable`
 
-The CSRF token header is required but any non-empty string works — the validation is loose.
+Pass the cookie file AND the real token as the `x-requestverificationtoken` header.
 
 ```bash
-VERSION="28.10.1"  # from Step 1
-
 curl -s -X POST "https://be.wizzair.com/${VERSION}/Api/search/timetable" \
   -H "Content-Type: application/json;charset=UTF-8" \
-  -H "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" \
-  -H "Origin: https://wizzair.com" \
-  -H "x-requestverificationtoken: dummy" \
+  -H "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 KHTML, like Gecko Chrome/124.0.0.0 Safari/537.36" \
+  -H "Origin: https://www.wizzair.com" \
+  -H "Referer: https://www.wizzair.com/en-gb/flights/search" \
+  -H "x-requestverificationtoken: ${TOKEN}" \
+  -b /tmp/wizz_session.txt \
   -d '{
     "flightList": [
       {"departureStation": "KRK", "arrivalStation": "RHO",
@@ -118,11 +152,15 @@ curl -s -X POST "https://be.wizzair.com/${VERSION}/Api/search/timetable" \
   }'
 ```
 
+**Error handling:**
+- `{"validationCodes":["InvalidMarket"]}` with HTTP 400 — Wizz Air doesn't operate this route. Not a session or auth problem; just skip it.
+- Empty response body — rate-limited or bot-blocked. Reduce request frequency or refresh the session.
+
 In Python:
 ```python
 import json, subprocess
 
-def wizz_timetable(version, dep, arr, date_from, date_to, adults=1):
+def wizz_timetable(version, token, dep, arr, date_from, date_to, adults=1):
     payload = json.dumps({
         "flightList": [{"departureStation": dep, "arrivalStation": arr,
                         "from": date_from, "to": date_to}],
@@ -135,12 +173,20 @@ def wizz_timetable(version, dep, arr, date_from, date_to, adults=1):
         "curl", "-s", "-X", "POST",
         f"https://be.wizzair.com/{version}/Api/search/timetable",
         "-H", "Content-Type: application/json;charset=UTF-8",
-        "-H", "User-Agent: Mozilla/5.0",
-        "-H", "Origin: https://wizzair.com",
-        "-H", "x-requestverificationtoken: dummy",
+        "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 KHTML, like Gecko Chrome/124.0.0.0 Safari/537.36",
+        "-H", "Origin: https://www.wizzair.com",
+        "-H", "Referer: https://www.wizzair.com/en-gb/flights/search",
+        "-H", f"x-requestverificationtoken: {token}",
+        "-b", WIZZ_COOKIE_FILE,
         "-d", payload,
     ], capture_output=True, text=True)
-    return json.loads(r.stdout).get("outboundFlights", [])
+    try:
+        data = json.loads(r.stdout)
+        if "validationCodes" in data:  # route doesn't exist — not an error
+            return []
+        return data.get("outboundFlights", [])
+    except Exception:
+        return []  # empty body = rate limited, silently skip
 ```
 
 Response fields per flight:
@@ -153,12 +199,58 @@ Note: this endpoint returns one result per day, not per individual flight. Use `
 
 ---
 
+## Ryanair schedules API
+
+The `farfnd` API returns **only the cheapest flight per route per day** — it silently skips other flights on the same route if they cost more. To discover all flights on a specific route, use the schedules API first (no prices), then cross-reference with `farfnd` for the price.
+
+```bash
+# All flights on a route for a given month (times in local timezone, no prices)
+curl -s "https://services-api.ryanair.com/timtbl/3/schedules/KRK/BRI/years/2026/months/7"
+```
+
+In Python:
+```python
+import subprocess, json
+
+def ryanair_schedules(orig, dest, year, month):
+    url = f"https://services-api.ryanair.com/timtbl/3/schedules/{orig}/{dest}/years/{year}/months/{month}"
+    r = subprocess.run(["curl", "-s", url, "-H", "Accept: application/json"],
+                       capture_output=True, text=True)
+    try:
+        data = json.loads(r.stdout)
+        result = {}
+        for day_entry in data.get("days", []):
+            day = day_entry["day"]
+            result[day] = [
+                (f["departureTime"], f["arrivalTime"], f.get("flightNumber", "?"))
+                for f in day_entry.get("flights", [])
+            ]
+        return result
+    except: return {}
+```
+
+**Important note on times:** the schedules API returns **local times**; the `farfnd` API returns **UTC**. For Polish airports in summer (UTC+2), subtract 2 hours to compare: schedules 08:00 local = farfnd ~06:00.
+
+The `farfnd` price applies to whichever schedule flight it matches. Prices for other flights on the same day are not accessible via API without a browser session — direct the user to the Ryanair website for those.
+
+---
+
+## Presenting results
+
+Always show **all available flights**, not just the cheapest one per airport. Use the schedules API to find which flights exist, `farfnd` for prices, and note when a flight's price requires website verification.
+
+Highlight the best option clearly (e.g. ⭐ or **bold**), but keep all options visible so the user can make an informed choice based on timing preferences, not just price.
+
+---
+
 ## Typical workflow
 
-1. Query **outbound** flights (all destinations or a specific route) for your departure date
-2. Filter results to coastal/relevant destinations using a set of IATA codes
-3. Query **return** flights from those destinations back to your home airports
-4. Combine into round-trip totals and sort by price
+1. Use **schedules API** to get all flight times on the target route and date
+2. Use **farfnd API** to get the cheapest fare (matches the cheapest flight in the schedule)
+3. For other flights in the schedule, note they exist but prices need website verification
+4. For Wizz Air, query the timetable endpoint directly per route
+5. Present all flights grouped by departure airport, highlight best value
+6. For round trips: combine outbound + return options and show all pairings sorted by total
 
 ---
 
