@@ -51,15 +51,37 @@ for f in ryanair_fares("KRK", "2026-06-25", "2026-06-25"):
     ob = f["outbound"]
     print(ob["arrivalAirport"]["iataCode"],
           ob["departureDate"][11:16], "->", ob["arrivalDate"][11:16],
-          "PLN", ob["price"]["value"],
+          ob["price"]["value"], ob["price"]["currencyCode"],
           ob["flightNumber"])
 ```
 
 Response fields per fare:
 - `outbound.departureDate` / `arrivalDate` — ISO datetime string
-- `outbound.price.value` — price in local currency (PLN for Polish airports)
+- `outbound.price.value` — price in the **departure airport's local currency**
+- `outbound.price.currencyCode` — always read this; do **not** assume PLN. Polish airports return PLN, Italian airports return EUR, Greek airports return EUR, Croatian airports return EUR, etc.
 - `outbound.flightNumber` — e.g. `FR7040`
 - `outbound.arrivalAirport.iataCode` — destination IATA
+
+### Round-trip return leg
+
+The farfnd API is departure-only — it cannot search *to* a specific airport. To price the return leg (e.g., Zadar → Krakow), call farfnd **from the destination** and filter by the origin IATA code:
+
+```python
+def ryanair_return_fares(destination_iata, origin_iata, date_from, date_to):
+    """Return flights from a coastal destination back to the origin airport."""
+    all_fares = ryanair_fares(destination_iata, date_from, date_to)
+    return [
+        f for f in all_fares
+        if f["outbound"]["arrivalAirport"]["iataCode"] == origin_iata
+    ]
+
+# Example: ZAD → KRK on Jul 26
+returns = ryanair_return_fares("ZAD", "KRK", "2026-07-26", "2026-07-26")
+```
+
+For a round-trip total: sum the outbound price (KRK → ZAD) and the return price (ZAD → KRK). Do **not** re-query KRK for the return date — that gives a second outbound, not a return price.
+
+**Mixed-currency round trips:** the outbound (from a Polish airport) will be in PLN; the return (from a foreign airport) will be in that country's currency (EUR for Italy, Greece, Croatia, Spain, etc.). Always read `price.currencyCode` on each leg and display both currencies separately, or convert to a common currency before summing. Never add PLN and EUR values as if they were the same unit.
 
 ---
 
@@ -250,7 +272,41 @@ Highlight the best option clearly (e.g. ⭐ or **bold**), but keep all options v
 3. For other flights in the schedule, note they exist but prices need website verification
 4. For Wizz Air, query the timetable endpoint directly per route
 5. Present all flights grouped by departure airport, highlight best value
-6. For round trips: combine outbound + return options and show all pairings sorted by total
+6. For round trips: query the return leg FROM the destination (see "Round-trip return leg" above), combine with outbound, and show pairings sorted by total
+
+---
+
+## Multi-origin shared destination workflow
+
+When travellers depart from **different cities** (e.g., one from Warsaw, friends from Krakow) and want to meet at the same coastal destination:
+
+1. **Query each origin separately** using farfnd for the outbound date(s).
+2. **Intersect the destination sets** — only keep destinations that have a flight from *every* origin.
+3. **Query return legs FROM each shared destination** back to each origin (using `ryanair_return_fares` above). A destination is only usable if returns exist for *all* origins.
+4. **Compute combined cost** per destination: sum all per-person round-trip prices (outbound + return for each traveller).
+5. **Sort by combined total** and present one row per destination.
+
+```python
+krk_out = outbound_by_dest("KRK", out_start, out_end)   # {dest: {date: fare}}
+wmi_out = outbound_by_dest("WMI", out_start, out_end)
+shared  = set(krk_out) & set(wmi_out)
+
+krk_ret = returns_from_dests(shared, "KRK", ret_start, ret_end)  # query from each dest→KRK
+wmi_ret = returns_from_dests(shared, "WMI", ret_start, ret_end)
+valid   = shared & set(krk_ret) & set(wmi_ret)
+
+for dest in sorted(valid):
+    combined = best_out(krk_out, dest) + best_out(wmi_out, dest) \
+             + best_ret(krk_ret, dest) + best_ret(wmi_ret, dest)
+    print(dest, combined)
+```
+
+### Flexible mode: avoid combination explosion
+
+With ±1 day and two origins you get up to 3 × 3 × 3 × 3 = 81 date combinations per destination, producing hundreds of rows. Reduce before presenting:
+- **Group by destination** and keep only the single cheapest date combination.
+- Apply time-of-day preferences (evening/morning) as a tiebreaker, not a filter.
+- Present one row per destination in the final table.
 
 ---
 
@@ -329,12 +385,21 @@ Critical: **never query Wizz Air with WMI** — the API does not recognise that 
 
 Use this set to filter Ryanair results:
 ```python
-COASTAL = {
+# Airports directly on the coast or on a sea island — genuine beach destinations
+COASTAL_DIRECT = {
     'ZAD','SPU','DBV','BRI','RMI','NAP','RHO','HER','CHQ','ATH',
     'JMK','SMI','MLA','PMI','IBZ','AGP','ALC','VLC','BCN','NCE',
     'VAR','LCA','FAO','OLB','AHO','CTA','PMO','CAG','SUF','REG',
-    'PSA','GRO','CIA','BGY','VCE','TPS','LMP',
+    'TPS','LMP',
 }
+
+# Gateway hubs near the coast — NOT beach destinations themselves
+# BGY = Milan Bergamo (inland), CIA = Rome Ciampino (30 km from sea),
+# PSA = Pisa, GRO = Girona, VCE = Venice (mainland terminal)
+COASTAL_GATEWAY = {'PSA', 'GRO', 'CIA', 'BGY', 'VCE'}
+
+# Combined — use for broad filtering, but flag GATEWAY airports in output
+COASTAL = COASTAL_DIRECT | COASTAL_GATEWAY
 ```
 
 ---
